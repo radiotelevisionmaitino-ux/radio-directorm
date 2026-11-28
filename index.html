@@ -6,7 +6,7 @@
     <title>Directo | Radio Maitino</title>
     <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
     <style>
-        /* Fondo negro y reproductor centrado, igual que tu captura */
+        /* Fondo negro y reproductor centrado, sin elementos adicionales */
         body { 
             background-color: #000; 
             margin: 0; 
@@ -26,58 +26,97 @@
     <audio id="reproductor" controls playsinline></audio>
 
     <script>
-        const MASTER_ID = 'maitino-studio-host-v2';
-        const PEER_OPTIONS = {
-            host: 'maitino-peer-server.onrender.com',
-            port: 443,
-            secure: true,
-            pingInterval: 10000,
-            config: {
-                iceServers: [
-                    { urls: 'stun:stun.l.google.com:19302' },
-                    { urls: 'stun:stun1.l.google.com:19302' },
-                    { urls: 'stun:stun2.l.google.com:19302' },
-                    { urls: 'stun:stun.cloudflare.com:3478' }
-                ]
-            }
+        const PRIVATE_HOST_ID = 'maitino-studio-host-v2';
+        const PUBLIC_HOST_ID = 'maitino-studio-host';
+        const PRIVATE_SERVER = 'maitino-peer-server.onrender.com';
+
+        const ICE_CONFIG = {
+            iceServers: [
+                { urls: 'stun:stun.l.google.com:19302' },
+                { urls: 'stun:stun1.l.google.com:19302' },
+                { urls: 'stun:stun2.l.google.com:19302' },
+                { urls: 'stun:stun.cloudflare.com:3478' }
+            ]
         };
 
         const reproductor = document.getElementById('reproductor');
 
-        let peer = null;
-        let currentCall = null;
-        let isConnectedMedia = false;
+        let activeKey = null; // 'priv' | 'pub' | null
         let userPaused = false;
+        let internalAction = false;
+        let playPendingGesture = false;
 
         let silentCtx = null;
         let silentStream = null;
         let wakeLock = null;
 
-        let callTimeout = null;
-        let reconnectTimer = null;
-        let disconnectGraceTimer = null;
+        // Estado independiente de los 2 receptores simultáneos (Privado + Público)
+        const channels = {
+            priv: createChannelState('priv', PRIVATE_HOST_ID, {
+                host: PRIVATE_SERVER,
+                port: 443,
+                secure: true,
+                pingInterval: 10000,
+                config: ICE_CONFIG
+            }),
+            pub: createChannelState('pub', PUBLIC_HOST_ID, {
+                pingInterval: 10000,
+                config: ICE_CONFIG
+            })
+        };
 
-        let lastBytesReceived = 0;
-        let stalledChecks = 0;
-        let deadPeerChecks = 0;
-
-        // Genera un canal de retorno silencioso sin pedir permiso de micrófono al oyente
-        function getSilentStream() {
-            if (silentStream && silentStream.active) return silentStream;
-            const AudioCtx = window.AudioContext || window.webkitAudioContext;
-            if (!silentCtx) silentCtx = new AudioCtx();
-            const dest = silentCtx.createMediaStreamDestination();
-            const osc = silentCtx.createOscillator();
-            const gain = silentCtx.createGain();
-            gain.gain.value = 0;
-            osc.connect(gain);
-            gain.connect(dest);
-            osc.start();
-            silentStream = dest.stream;
-            return silentStream;
+        function createChannelState(key, hostId, peerOptions) {
+            return {
+                key,
+                hostId,
+                peerOptions,
+                peer: null,
+                call: null,
+                dataConn: null,
+                stream: null,
+                hasMedia: false,
+                flowing: false,
+                lastBytes: 0,
+                lastPackets: 0,
+                stallCount: 0,
+                deadPeerCount: 0,
+                callTimeout: null,
+                legacyFallbackTimer: null,
+                graceTimer: null,
+                reconnectTimer: null
+            };
         }
 
-        // Evita que móviles o tablets suspendan la recepción en emisiones largas
+        // Negociación Opus Estéreo hasta 510 kbps con FEC y flujo continuo de paquetes (usedtx=0)
+        function enhanceSdp(sdp) {
+            if (!sdp) return sdp;
+            const opusParams = 'minptime=10;useinbandfec=1;usedtx=0;stereo=1;sprop-stereo=1;maxaveragebitrate=510000';
+            if (/minptime=10;useinbandfec=1/.test(sdp)) {
+                return sdp.replace(/minptime=10;useinbandfec=1[^\r\n]*/g, opusParams);
+            }
+            return sdp;
+        }
+
+        // Genera pista muda local sin solicitar micrófono al oyente
+        function getSilentStream() {
+            if (silentStream && silentStream.active) return silentStream;
+            try {
+                const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                if (!silentCtx) silentCtx = new AudioCtx();
+                const dest = silentCtx.createMediaStreamDestination();
+                const osc = silentCtx.createOscillator();
+                const gain = silentCtx.createGain();
+                gain.gain.value = 0;
+                osc.connect(gain);
+                gain.connect(dest);
+                osc.start();
+                silentStream = dest.stream;
+                return silentStream;
+            } catch (e) {
+                return null;
+            }
+        }
+
         async function requestWakeLock() {
             if ('wakeLock' in navigator && !wakeLock) {
                 try {
@@ -87,200 +126,446 @@
             }
         }
 
-        document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'visible' && !reproductor.paused) {
-                requestWakeLock();
-            }
-        });
-
-        reproductor.addEventListener('play', () => {
-            userPaused = false;
-            if (silentCtx && silentCtx.state === 'suspended') {
-                silentCtx.resume().catch(() => {});
-            }
-            requestWakeLock();
-            if (!isConnectedMedia) scheduleReconnect(200);
-        });
-
-        reproductor.addEventListener('pause', () => {
-            if (isConnectedMedia && reproductor.srcObject && reproductor.srcObject.active) {
-                userPaused = true;
-            }
-        });
-
-        function clearTimers() {
-            if (callTimeout) { clearTimeout(callTimeout); callTimeout = null; }
-            if (disconnectGraceTimer) { clearTimeout(disconnectGraceTimer); disconnectGraceTimer = null; }
+        // Integración invisible con controles de pantalla bloqueada / Bluetooth / coche
+        function setupMediaSession() {
+            if (!('mediaSession' in navigator)) return;
+            try {
+                if (!navigator.mediaSession.metadata) {
+                    navigator.mediaSession.metadata = new MediaMetadata({
+                        title: 'Directo',
+                        artist: 'Radio Maitino'
+                    });
+                }
+                navigator.mediaSession.setActionHandler('play', () => {
+                    userPaused = false;
+                    safePlay();
+                });
+                navigator.mediaSession.setActionHandler('pause', () => {
+                    userPaused = true;
+                    internalAction = true;
+                    reproductor.pause();
+                    setTimeout(() => { internalAction = false; }, 100);
+                });
+            } catch (e) {}
         }
 
-        function scheduleReconnect(delay = 2500) {
-            if (reconnectTimer || isConnectedMedia) return;
-            reconnectTimer = setTimeout(() => {
-                reconnectTimer = null;
-                connectToStudio();
-            }, delay);
+        function safePlay() {
+            if (userPaused || !reproductor.srcObject) return;
+            internalAction = true;
+            const playPromise = reproductor.play();
+            if (playPromise && typeof playPromise.then === 'function') {
+                playPromise.then(() => {
+                    playPendingGesture = false;
+                    internalAction = false;
+                    requestWakeLock();
+                    setupMediaSession();
+                }).catch((err) => {
+                    internalAction = false;
+                    if (err && err.name === 'NotAllowedError') {
+                        playPendingGesture = true;
+                    }
+                });
+            } else {
+                internalAction = false;
+            }
         }
 
-        function handleMediaDrop() {
-            isConnectedMedia = false;
-            clearTimers();
-            if (currentCall) {
-                const oldCall = currentCall;
-                currentCall = null;
+        // Conmuta el reproductor al canal indicado sin cortar la reproducción
+        function selectActiveChannel(key) {
+            const ch = channels[key];
+            if (!ch || !ch.hasMedia || !ch.stream) return;
+
+            activeKey = key;
+            if (reproductor.srcObject !== ch.stream) {
+                internalAction = true;
+                reproductor.srcObject = ch.stream;
+                setTimeout(() => { internalAction = false; }, 150);
+            }
+            safePlay();
+        }
+
+        // Si el canal en uso cae, salta en 0 ms al otro receptor en espera caliente (Hot-Standby)
+        function evaluateFailover() {
+            const current = activeKey ? channels[activeKey] : null;
+            if (current && current.hasMedia && current.stream && current.stream.active) {
+                return;
+            }
+
+            const backupKey = activeKey === 'priv' ? 'pub' : 'priv';
+            const backup = channels[backupKey];
+            const other = activeKey ? backup : (channels.priv.hasMedia ? channels.priv : channels.pub);
+
+            if (other && other.hasMedia && other.stream && other.stream.active) {
+                selectActiveChannel(other.key);
+            } else {
+                activeKey = null;
+            }
+        }
+
+        function clearChannelTimers(ch) {
+            if (ch.callTimeout) { clearTimeout(ch.callTimeout); ch.callTimeout = null; }
+            if (ch.legacyFallbackTimer) { clearTimeout(ch.legacyFallbackTimer); ch.legacyFallbackTimer = null; }
+            if (ch.graceTimer) { clearTimeout(ch.graceTimer); ch.graceTimer = null; }
+        }
+
+        function scheduleChannelReconnect(ch, delayMs = 2500) {
+            if (ch.reconnectTimer || ch.hasMedia) return;
+            ch.reconnectTimer = setTimeout(() => {
+                ch.reconnectTimer = null;
+                connectChannel(ch);
+            }, delayMs);
+        }
+
+        function handleChannelDrop(ch) {
+            ch.hasMedia = false;
+            ch.flowing = false;
+            ch.stream = null;
+            clearChannelTimers(ch);
+
+            if (ch.call) {
+                const oldCall = ch.call;
+                ch.call = null;
                 try { oldCall.close(); } catch (e) {}
             }
-            scheduleReconnect(2000);
-        }
 
-        function initPeer() {
-            if (peer) {
-                try { peer.destroy(); } catch (e) {}
-                peer = null;
+            if (activeKey === ch.key) {
+                evaluateFailover();
             }
 
-            peer = new Peer(PEER_OPTIONS);
+            scheduleChannelReconnect(ch, 2000);
+        }
+
+        function bindCallStreamHandlers(ch, call) {
+            ch.call = call;
+
+            call.on('stream', (remoteStream) => {
+                if (ch.call !== call) return;
+                clearChannelTimers(ch);
+
+                ch.stream = remoteStream;
+                ch.hasMedia = true;
+                ch.flowing = true;
+                ch.lastBytes = 0;
+                ch.lastPackets = 0;
+                ch.stallCount = 0;
+
+                // Si ningún canal está sonando aún, entra al instante; si el otro ya suena sano, queda de respaldo en caliente
+                if (!activeKey || activeKey === ch.key || !channels[activeKey].hasMedia) {
+                    selectActiveChannel(ch.key);
+                }
+
+                remoteStream.getAudioTracks().forEach(track => {
+                    track.onended = () => {
+                        if (ch.call === call) handleChannelDrop(ch);
+                    };
+                });
+            });
+
+            const monitorPc = () => {
+                const pc = call.peerConnection;
+                if (!pc || pc._dualWatched) return;
+                pc._dualWatched = true;
+
+                const onStateChange = () => {
+                    if (ch.call !== call) return;
+                    const st = pc.iceConnectionState || pc.connectionState;
+
+                    if (st === 'connected' || st === 'completed') {
+                        if (ch.graceTimer) {
+                            clearTimeout(ch.graceTimer);
+                            ch.graceTimer = null;
+                        }
+                    } else if (st === 'disconnected') {
+                        if (typeof pc.restartIce === 'function') {
+                            try { pc.restartIce(); } catch (e) {}
+                        }
+                        // Si el otro canal está listo y fluido, conmuta ya para evitar cualquier microcorte
+                        const altKey = ch.key === 'priv' ? 'pub' : 'priv';
+                        if (activeKey === ch.key && channels[altKey].hasMedia && channels[altKey].flowing) {
+                            selectActiveChannel(altKey);
+                        }
+                        if (!ch.graceTimer) {
+                            ch.graceTimer = setTimeout(() => {
+                                if (ch.call === call) handleChannelDrop(ch);
+                            }, 7500);
+                        }
+                    } else if (st === 'failed' || st === 'closed') {
+                        handleChannelDrop(ch);
+                    }
+                };
+
+                pc.addEventListener('iceconnectionstatechange', onStateChange);
+                pc.addEventListener('connectionstatechange', onStateChange);
+            };
+
+            monitorPc();
+            setTimeout(monitorPc, 500);
+
+            call.on('close', () => {
+                if (ch.call === call) handleChannelDrop(ch);
+            });
+
+            call.on('error', () => {
+                if (ch.call === call) handleChannelDrop(ch);
+            });
+        }
+
+        function openControlLink(ch) {
+            if (!ch.peer || ch.peer.destroyed || ch.peer.disconnected) return;
+            if (ch.dataConn && ch.dataConn.open) return;
+
+            try {
+                const conn = ch.peer.connect(ch.hostId, { reliable: true });
+                ch.dataConn = conn;
+                conn.on('close', () => { if (ch.dataConn === conn) ch.dataConn = null; });
+                conn.on('error', () => { if (ch.dataConn === conn) ch.dataConn = null; });
+            } catch (e) {}
+        }
+
+        function initChannelPeer(ch) {
+            clearChannelTimers(ch);
+            if (ch.peer) {
+                try { ch.peer.destroy(); } catch (e) {}
+                ch.peer = null;
+            }
+
+            const peer = new Peer(ch.peerOptions);
+            ch.peer = peer;
 
             peer.on('open', () => {
-                deadPeerChecks = 0;
-                connectToStudio();
+                if (ch.peer !== peer) return;
+                ch.deadPeerCount = 0;
+                connectChannel(ch);
+            });
+
+            // Acepta llamadas entrantes de recuperación si el Estudio pulsa "Refrescar Conexiones"
+            peer.on('call', (incomingCall) => {
+                if (ch.peer !== peer) return;
+                if (ch.hasMedia && ch.flowing && ch.call) {
+                    try { incomingCall.close(); } catch (e) {}
+                    return;
+                }
+                if (ch.call && ch.call !== incomingCall) {
+                    try { ch.call.close(); } catch (e) {}
+                }
+                incomingCall.answer(undefined, { sdpTransform: enhanceSdp });
+                bindCallStreamHandlers(ch, incomingCall);
             });
 
             peer.on('disconnected', () => {
-                if (peer && !peer.destroyed) {
+                if (ch.peer === peer && !peer.destroyed) {
                     try { peer.reconnect(); } catch (e) {}
                 }
             });
 
             peer.on('error', (err) => {
-                // Si el audio P2P ya está sonando, no cortamos el flujo por un fallo puntual de señalización
-                if (isConnectedMedia) {
-                    if (peer && peer.disconnected && !peer.destroyed) {
+                if (ch.peer !== peer) return;
+                // Si el flujo de audio P2P ya está activo, jamás se corta por un aviso del servidor de señalización
+                if (ch.hasMedia) {
+                    if (peer.disconnected && !peer.destroyed) {
                         try { peer.reconnect(); } catch (e) {}
                     }
                     return;
                 }
-
-                if (err.type === 'peer-unavailable') {
-                    scheduleReconnect(3000);
-                } else {
-                    scheduleReconnect(4000);
-                }
+                const retryMs = (err && err.type === 'peer-unavailable') ? 3500 : 4500;
+                scheduleChannelReconnect(ch, retryMs);
             });
         }
 
-        function connectToStudio() {
-            if (isConnectedMedia) return;
+        function connectChannel(ch) {
+            if (ch.hasMedia) return;
 
-            if (!peer || peer.destroyed) {
-                initPeer();
+            if (!ch.peer || ch.peer.destroyed) {
+                initChannelPeer(ch);
                 return;
             }
 
-            if (peer.disconnected) {
-                try { peer.reconnect(); } catch (e) {}
-                scheduleReconnect(3000);
+            if (ch.peer.disconnected) {
+                try { ch.peer.reconnect(); } catch (e) {}
+                scheduleChannelReconnect(ch, 3000);
                 return;
             }
 
-            clearTimers();
-            if (currentCall) {
-                const prev = currentCall;
-                currentCall = null;
+            clearChannelTimers(ch);
+            if (ch.call) {
+                const prev = ch.call;
+                ch.call = null;
                 try { prev.close(); } catch (e) {}
             }
 
-            const stream = getSilentStream();
-            const call = peer.call(MASTER_ID, stream, {
-                metadata: { role: 'listener' },
-                sdpTransform: (sdp) => sdp.replace(
-                    /minptime=10;useinbandfec=1/g,
-                    'minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=256000'
-                )
-            });
+            // Enlace de datos registrado en el transmisor para soporte de "Refrescar Conexiones" y fallback legacy
+            openControlLink(ch);
 
-            if (!call) {
-                scheduleReconnect(3000);
-                return;
+            const localDummy = getSilentStream();
+            if (localDummy) {
+                const outCall = ch.peer.call(ch.hostId, localDummy, {
+                    metadata: { role: 'listener' },
+                    sdpTransform: enhanceSdp
+                });
+
+                if (outCall) {
+                    bindCallStreamHandlers(ch, outCall);
+                } else {
+                    scheduleChannelReconnect(ch, 3000);
+                    return;
+                }
             }
 
-            currentCall = call;
+            // Respaldo híbrido: si en 4.5s no contestó por llamada directa, solicita empuje por check_live
+            ch.legacyFallbackTimer = setTimeout(() => {
+                if (!ch.hasMedia && ch.dataConn && ch.dataConn.open) {
+                    try { ch.dataConn.send({ command: 'check_live' }); } catch (e) {}
+                }
+            }, 4500);
 
-            // Si en 12 segundos no responde el estudio, reintenta limpiamente
-            callTimeout = setTimeout(() => {
-                if (!isConnectedMedia && currentCall === call) {
-                    handleMediaDrop();
+            ch.callTimeout = setTimeout(() => {
+                if (!ch.hasMedia) {
+                    handleChannelDrop(ch);
                 }
             }, 12000);
-
-            call.on('stream', (remoteStream) => {
-                if (currentCall !== call) return;
-                clearTimers();
-                isConnectedMedia = true;
-                lastBytesReceived = 0;
-                stalledChecks = 0;
-
-                if (reproductor.srcObject !== remoteStream) {
-                    reproductor.srcObject = remoteStream;
-                }
-
-                if (!userPaused) {
-                    reproductor.play().then(() => requestWakeLock()).catch(() => {});
-                }
-
-                remoteStream.getAudioTracks().forEach(track => {
-                    track.onended = () => {
-                        if (currentCall === call) handleMediaDrop();
-                    };
-                });
-            });
-
-            const monitorPeerConnection = () => {
-                const pc = call.peerConnection;
-                if (!pc) return;
-
-                const checkState = () => {
-                    if (currentCall !== call) return;
-                    const state = pc.iceConnectionState || pc.connectionState;
-
-                    if (state === 'connected' || state === 'completed') {
-                        if (disconnectGraceTimer) {
-                            clearTimeout(disconnectGraceTimer);
-                            disconnectGraceTimer = null;
-                        }
-                    } else if (state === 'disconnected') {
-                        // Margen de 7s para microcortes de Wi-Fi/datos móviles antes de reconectar
-                        if (!disconnectGraceTimer) {
-                            disconnectGraceTimer = setTimeout(() => {
-                                if (currentCall === call) handleMediaDrop();
-                            }, 7000);
-                        }
-                    } else if (state === 'failed' || state === 'closed') {
-                        handleMediaDrop();
-                    }
-                };
-
-                pc.addEventListener('iceconnectionstatechange', checkState);
-                pc.addEventListener('connectionstatechange', checkState);
-            };
-
-            monitorPeerConnection();
-            setTimeout(monitorPeerConnection, 500);
-
-            call.on('close', () => {
-                if (currentCall === call) handleMediaDrop();
-            });
-
-            call.on('error', () => {
-                if (currentCall === call) handleMediaDrop();
-            });
         }
 
-        // Vigilante continuo cada 5 segundos para emisiones de larga duración (horas)
+        // Eventos del reproductor nativo
+        reproductor.addEventListener('play', () => {
+            userPaused = false;
+            playPendingGesture = false;
+            if (silentCtx && silentCtx.state === 'suspended') {
+                silentCtx.resume().catch(() => {});
+            }
+            requestWakeLock();
+            setupMediaSession();
+
+            if (!channels.priv.hasMedia) scheduleChannelReconnect(channels.priv, 100);
+            if (!channels.pub.hasMedia) scheduleChannelReconnect(channels.pub, 100);
+            evaluateFailover();
+        });
+
+        reproductor.addEventListener('pause', () => {
+            if (internalAction || playPendingGesture) return;
+            const src = reproductor.srcObject;
+            if (!src || !src.active || reproductor.ended) return;
+            const tracks = src.getAudioTracks();
+            if (!tracks.length || tracks[0].readyState !== 'live') return;
+            userPaused = true;
+        });
+
+        // Desbloqueo ante cualquier toque en pantalla si el navegador retuvo el Autoplay inicial
+        ['click', 'touchstart', 'keydown'].forEach(evt => {
+            window.addEventListener(evt, () => {
+                if (silentCtx && silentCtx.state === 'suspended') {
+                    silentCtx.resume().catch(() => {});
+                }
+                if (playPendingGesture && !userPaused && reproductor.srcObject) {
+                    safePlay();
+                }
+            }, { passive: true });
+        });
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible' && !userPaused && !reproductor.paused) {
+                requestWakeLock();
+            }
+        });
+
+        // Vigilante dual continuo cada 3 segundos (mide paquetes reales en ambos caminos durante horas)
         setInterval(async () => {
-            if (peer && !peer.destroyed && peer.disconnected) {
-                try { peer.reconnect(); } catch (e) {}
+            for (const key of ['priv', 'pub']) {
+                const ch = channels[key];
+
+                if (ch.peer && !ch.peer.destroyed) {
+                    if (ch.peer.disconnected) {
+                        try { ch.peer.reconnect(); } catch (e) {}
+                    } else if (ch.peer.socket) {
+                        try { ch.peer.socket.send({ type: 'HEARTBEAT' }); } catch (e) {}
+                    }
+                }
+
+                if (!ch.hasMedia) {
+                    if (!ch.peer || ch.peer.destroyed || ch.peer.disconnected) {
+                        ch.deadPeerCount++;
+                        if (ch.deadPeerCount >= 4) {
+                            ch.deadPeerCount = 0;
+                            initChannelPeer(ch);
+                            continue;
+                        }
+                    }
+                    if (!ch.callTimeout && !ch.reconnectTimer) {
+                        scheduleChannelReconnect(ch, 1000);
+                    }
+                    continue;
+                }
+
+                openControlLink(ch);
+
+                if (ch.call && ch.call.peerConnection) {
+                    try {
+                        const stats = await ch.call.peerConnection.getStats();
+                        let bytes = 0;
+                        let packets = 0;
+                        stats.forEach(report => {
+                            if (report.type === 'inbound-rtp' && (report.kind === 'audio' || report.mediaType === 'audio')) {
+                                bytes += report.bytesReceived || 0;
+                                packets += report.packetsReceived || 0;
+                            }
+                        });
+
+                        if (bytes > ch.lastBytes || packets > ch.lastPackets) {
+                            ch.lastBytes = bytes;
+                            ch.lastPackets = packets;
+                            ch.flowing = true;
+                            ch.stallCount = 0;
+                        } else {
+                            ch.stallCount++;
+                            const altKey = key === 'priv' ? 'pub' : 'priv';
+                            // Si el canal activo deja de recibir paquetes 6s y el gemelo está vivo, cambia sin corte
+                            if (activeKey === key && ch.stallCount >= 2 && channels[altKey].hasMedia && channels[altKey].flowing) {
+                                selectActiveChannel(altKey);
+                            }
+                            if (ch.stallCount >= 4) {
+                                ch.stallCount = 0;
+                                handleChannelDrop(ch);
+                            }
+                        }
+                    } catch (e) {}
+                }
             }
 
-            if (!isConnectedMedia) {
-                if (!peer || peer.destroyed || peer.disconnected) {
-                    deadPeer
+            evaluateFailover();
+
+            // Recuperación automática tras interrupciones del sistema (ej. llamada telefónica entrante en el móvil)
+            if (!userPaused && !playPendingGesture && activeKey && channels[activeKey].hasMedia && reproductor.paused) {
+                safePlay();
+            }
+        }, 3000);
+
+        // Keep-Alive HTTP hacia el servidor privado en Render para emisiones indefinidas
+        function wakePrivateServer() {
+            fetch(`https://${PRIVATE_SERVER}/`, { mode: 'no-cors', cache: 'no-store' }).catch(() => {});
+        }
+        wakePrivateServer();
+        setInterval(wakePrivateServer, 40000);
+
+        // Reacción inmediata ante cambios de red Wi-Fi / Datos Móviles
+        function onNetworkChange() {
+            wakePrivateServer();
+            ['priv', 'pub'].forEach(key => {
+                const ch = channels[key];
+                if (!ch.hasMedia) {
+                    if (ch.reconnectTimer) { clearTimeout(ch.reconnectTimer); ch.reconnectTimer = null; }
+                    scheduleChannelReconnect(ch, 300);
+                } else if (ch.peer && ch.peer.disconnected && !ch.peer.destroyed) {
+                    try { ch.peer.reconnect(); } catch (e) {}
+                }
+            });
+        }
+        window.addEventListener('online', onNetworkChange);
+        if (navigator.connection && typeof navigator.connection.addEventListener === 'function') {
+            navigator.connection.addEventListener('change', onNetworkChange);
+        }
+
+        // Arranque simultáneo del Doble Receptor (Red Privada + Red Pública)
+        initChannelPeer(channels.priv);
+        initChannelPeer(channels.pub);
+    </script>
+</body>
+</html>
