@@ -23,30 +23,264 @@
 </head>
 <body>
 
-    <audio id="reproductor" controls></audio>
+    <audio id="reproductor" controls playsinline></audio>
 
     <script>
-        const MASTER_ID = 'maitino-studio-host';
+        const MASTER_ID = 'maitino-studio-host-v2';
+        const PEER_OPTIONS = {
+            host: 'maitino-peer-server.onrender.com',
+            port: 443,
+            secure: true,
+            pingInterval: 10000,
+            config: {
+                iceServers: [
+                    { urls: 'stun:stun.l.google.com:19302' },
+                    { urls: 'stun:stun1.l.google.com:19302' },
+                    { urls: 'stun:stun2.l.google.com:19302' },
+                    { urls: 'stun:stun.cloudflare.com:3478' }
+                ]
+            }
+        };
+
         const reproductor = document.getElementById('reproductor');
 
-        // 1. Iniciamos la conexión P2P de forma silenciosa
-        const peer = new Peer({ config: { 'iceServers': [{ urls: 'stun:stun.l.google.com:19302' }] } });
+        let peer = null;
+        let currentCall = null;
+        let isConnectedMedia = false;
+        let userPaused = false;
 
-        // 2. Al abrir, avisamos al Estudio para que empiece a emitir
-        peer.on('open', () => {
-            let conn = peer.connect(MASTER_ID, { reliable: true });
-            conn.on('open', () => conn.send({ command: 'check_live' }));
+        let silentCtx = null;
+        let silentStream = null;
+        let wakeLock = null;
+
+        let callTimeout = null;
+        let reconnectTimer = null;
+        let disconnectGraceTimer = null;
+
+        let lastBytesReceived = 0;
+        let stalledChecks = 0;
+        let deadPeerChecks = 0;
+
+        // Genera un canal de retorno silencioso sin pedir permiso de micrófono al oyente
+        function getSilentStream() {
+            if (silentStream && silentStream.active) return silentStream;
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            if (!silentCtx) silentCtx = new AudioCtx();
+            const dest = silentCtx.createMediaStreamDestination();
+            const osc = silentCtx.createOscillator();
+            const gain = silentCtx.createGain();
+            gain.gain.value = 0;
+            osc.connect(gain);
+            gain.connect(dest);
+            osc.start();
+            silentStream = dest.stream;
+            return silentStream;
+        }
+
+        // Evita que móviles o tablets suspendan la recepción en emisiones largas
+        async function requestWakeLock() {
+            if ('wakeLock' in navigator && !wakeLock) {
+                try {
+                    wakeLock = await navigator.wakeLock.request('screen');
+                    wakeLock.addEventListener('release', () => { wakeLock = null; });
+                } catch (e) {}
+            }
+        }
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible' && !reproductor.paused) {
+                requestWakeLock();
+            }
         });
 
-        // 3. Recibimos el audio y lo inyectamos en el reproductor nativo
-        peer.on('call', (call) => {
-            call.answer();
-            call.on('stream', (stream) => {
-                reproductor.srcObject = stream;
-                // Intentamos reproducir automáticamente (puede requerir que el usuario pulse Play)
-                reproductor.play().catch(() => console.log("Pulsa Play para escuchar"));
+        reproductor.addEventListener('play', () => {
+            userPaused = false;
+            if (silentCtx && silentCtx.state === 'suspended') {
+                silentCtx.resume().catch(() => {});
+            }
+            requestWakeLock();
+            if (!isConnectedMedia) scheduleReconnect(200);
+        });
+
+        reproductor.addEventListener('pause', () => {
+            if (isConnectedMedia && reproductor.srcObject && reproductor.srcObject.active) {
+                userPaused = true;
+            }
+        });
+
+        function clearTimers() {
+            if (callTimeout) { clearTimeout(callTimeout); callTimeout = null; }
+            if (disconnectGraceTimer) { clearTimeout(disconnectGraceTimer); disconnectGraceTimer = null; }
+        }
+
+        function scheduleReconnect(delay = 2500) {
+            if (reconnectTimer || isConnectedMedia) return;
+            reconnectTimer = setTimeout(() => {
+                reconnectTimer = null;
+                connectToStudio();
+            }, delay);
+        }
+
+        function handleMediaDrop() {
+            isConnectedMedia = false;
+            clearTimers();
+            if (currentCall) {
+                const oldCall = currentCall;
+                currentCall = null;
+                try { oldCall.close(); } catch (e) {}
+            }
+            scheduleReconnect(2000);
+        }
+
+        function initPeer() {
+            if (peer) {
+                try { peer.destroy(); } catch (e) {}
+                peer = null;
+            }
+
+            peer = new Peer(PEER_OPTIONS);
+
+            peer.on('open', () => {
+                deadPeerChecks = 0;
+                connectToStudio();
             });
-        });
-    </script>
-</body>
-</html>
+
+            peer.on('disconnected', () => {
+                if (peer && !peer.destroyed) {
+                    try { peer.reconnect(); } catch (e) {}
+                }
+            });
+
+            peer.on('error', (err) => {
+                // Si el audio P2P ya está sonando, no cortamos el flujo por un fallo puntual de señalización
+                if (isConnectedMedia) {
+                    if (peer && peer.disconnected && !peer.destroyed) {
+                        try { peer.reconnect(); } catch (e) {}
+                    }
+                    return;
+                }
+
+                if (err.type === 'peer-unavailable') {
+                    scheduleReconnect(3000);
+                } else {
+                    scheduleReconnect(4000);
+                }
+            });
+        }
+
+        function connectToStudio() {
+            if (isConnectedMedia) return;
+
+            if (!peer || peer.destroyed) {
+                initPeer();
+                return;
+            }
+
+            if (peer.disconnected) {
+                try { peer.reconnect(); } catch (e) {}
+                scheduleReconnect(3000);
+                return;
+            }
+
+            clearTimers();
+            if (currentCall) {
+                const prev = currentCall;
+                currentCall = null;
+                try { prev.close(); } catch (e) {}
+            }
+
+            const stream = getSilentStream();
+            const call = peer.call(MASTER_ID, stream, {
+                metadata: { role: 'listener' },
+                sdpTransform: (sdp) => sdp.replace(
+                    /minptime=10;useinbandfec=1/g,
+                    'minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=256000'
+                )
+            });
+
+            if (!call) {
+                scheduleReconnect(3000);
+                return;
+            }
+
+            currentCall = call;
+
+            // Si en 12 segundos no responde el estudio, reintenta limpiamente
+            callTimeout = setTimeout(() => {
+                if (!isConnectedMedia && currentCall === call) {
+                    handleMediaDrop();
+                }
+            }, 12000);
+
+            call.on('stream', (remoteStream) => {
+                if (currentCall !== call) return;
+                clearTimers();
+                isConnectedMedia = true;
+                lastBytesReceived = 0;
+                stalledChecks = 0;
+
+                if (reproductor.srcObject !== remoteStream) {
+                    reproductor.srcObject = remoteStream;
+                }
+
+                if (!userPaused) {
+                    reproductor.play().then(() => requestWakeLock()).catch(() => {});
+                }
+
+                remoteStream.getAudioTracks().forEach(track => {
+                    track.onended = () => {
+                        if (currentCall === call) handleMediaDrop();
+                    };
+                });
+            });
+
+            const monitorPeerConnection = () => {
+                const pc = call.peerConnection;
+                if (!pc) return;
+
+                const checkState = () => {
+                    if (currentCall !== call) return;
+                    const state = pc.iceConnectionState || pc.connectionState;
+
+                    if (state === 'connected' || state === 'completed') {
+                        if (disconnectGraceTimer) {
+                            clearTimeout(disconnectGraceTimer);
+                            disconnectGraceTimer = null;
+                        }
+                    } else if (state === 'disconnected') {
+                        // Margen de 7s para microcortes de Wi-Fi/datos móviles antes de reconectar
+                        if (!disconnectGraceTimer) {
+                            disconnectGraceTimer = setTimeout(() => {
+                                if (currentCall === call) handleMediaDrop();
+                            }, 7000);
+                        }
+                    } else if (state === 'failed' || state === 'closed') {
+                        handleMediaDrop();
+                    }
+                };
+
+                pc.addEventListener('iceconnectionstatechange', checkState);
+                pc.addEventListener('connectionstatechange', checkState);
+            };
+
+            monitorPeerConnection();
+            setTimeout(monitorPeerConnection, 500);
+
+            call.on('close', () => {
+                if (currentCall === call) handleMediaDrop();
+            });
+
+            call.on('error', () => {
+                if (currentCall === call) handleMediaDrop();
+            });
+        }
+
+        // Vigilante continuo cada 5 segundos para emisiones de larga duración (horas)
+        setInterval(async () => {
+            if (peer && !peer.destroyed && peer.disconnected) {
+                try { peer.reconnect(); } catch (e) {}
+            }
+
+            if (!isConnectedMedia) {
+                if (!peer || peer.destroyed || peer.disconnected) {
+                    deadPeer
