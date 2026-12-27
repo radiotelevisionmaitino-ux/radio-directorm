@@ -50,7 +50,7 @@
         let silentStream = null;
         let wakeLock = null;
 
-        // Estado independiente de los 2 receptores simultáneos (Privado + Público)
+        // Estado independiente de los 2 receptores simultáneos (Privado + Público en Hot-Standby)
         const channels = {
             priv: createChannelState('priv', PRIVATE_HOST_ID, {
                 host: PRIVATE_SERVER,
@@ -73,6 +73,7 @@
                 peer: null,
                 call: null,
                 dataConn: null,
+                dataConnecting: false,
                 stream: null,
                 hasMedia: false,
                 flowing: false,
@@ -87,14 +88,41 @@
             };
         }
 
-        // Negociación Opus Estéreo hasta 510 kbps con FEC y flujo continuo de paquetes (usedtx=0)
+        // Negociación Opus HQ 48kHz CBR alineada con el Transmisor (acepta desde 9 kbps hasta 512 kbps y cualquier filtro de banda/modo)
         function enhanceSdp(sdp) {
             if (!sdp) return sdp;
-            const opusParams = 'minptime=10;useinbandfec=1;usedtx=0;stereo=1;sprop-stereo=1;maxaveragebitrate=510000';
+            const opusParams = 'minptime=10;ptime=20;useinbandfec=1;usedtx=0;cbr=1;maxplaybackrate=48000;sprop-maxcapturerate=48000;stereo=1;sprop-stereo=1;maxaveragebitrate=510000';
             if (/minptime=10;useinbandfec=1/.test(sdp)) {
                 return sdp.replace(/minptime=10;useinbandfec=1[^\r\n]*/g, opusParams);
             }
             return sdp;
+        }
+
+        // Optimiza el receptor RTP para modo música/broadcast (evita procesado telefónico o microcortes de jitter en 4G/5G)
+        function optimizeReceiverConnection(call, remoteStream) {
+            try {
+                if (remoteStream) {
+                    remoteStream.getAudioTracks().forEach(track => {
+                        if ('contentHint' in track) {
+                            try { track.contentHint = 'music'; } catch (e) {}
+                        }
+                    });
+                }
+                const pc = call && call.peerConnection;
+                if (pc && typeof pc.getReceivers === 'function') {
+                    pc.getReceivers().forEach(receiver => {
+                        if (receiver.track && receiver.track.kind === 'audio') {
+                            // Pequeño colchón de estabilidad de red (~120 ms) para evitar chasquidos o cortes en móvil
+                            if ('playoutDelayHint' in receiver) {
+                                try { receiver.playoutDelayHint = 0.12; } catch (e) {}
+                            }
+                            if ('jitterBufferTarget' in receiver) {
+                                try { receiver.jitterBufferTarget = 120; } catch (e) {}
+                            }
+                        }
+                    });
+                }
+            } catch (e) {}
         }
 
         // Genera pista muda local sin solicitar micrófono al oyente
@@ -102,7 +130,7 @@
             if (silentStream && silentStream.active) return silentStream;
             try {
                 const AudioCtx = window.AudioContext || window.webkitAudioContext;
-                if (!silentCtx) silentCtx = new AudioCtx();
+                if (!silentCtx) silentCtx = new AudioCtx({ sampleRate: 48000 });
                 const dest = silentCtx.createMediaStreamDestination();
                 const osc = silentCtx.createOscillator();
                 const gain = silentCtx.createGain();
@@ -242,6 +270,8 @@
                 if (ch.call !== call) return;
                 clearChannelTimers(ch);
 
+                optimizeReceiverConnection(call, remoteStream);
+
                 ch.stream = remoteStream;
                 ch.hasMedia = true;
                 ch.flowing = true;
@@ -249,7 +279,7 @@
                 ch.lastPackets = 0;
                 ch.stallCount = 0;
 
-                // Si ningún canal está sonando aún, entra al instante; si el otro ya suena sano, queda de respaldo en caliente
+                // Si ningún canal suena aún, entra al instante; si el otro ya suena sano, queda de respaldo en caliente
                 if (!activeKey || activeKey === ch.key || !channels[activeKey].hasMedia) {
                     selectActiveChannel(ch.key);
                 }
@@ -271,6 +301,7 @@
                     const st = pc.iceConnectionState || pc.connectionState;
 
                     if (st === 'connected' || st === 'completed') {
+                        optimizeReceiverConnection(call, ch.stream);
                         if (ch.graceTimer) {
                             clearTimeout(ch.graceTimer);
                             ch.graceTimer = null;
@@ -279,7 +310,6 @@
                         if (typeof pc.restartIce === 'function') {
                             try { pc.restartIce(); } catch (e) {}
                         }
-                        // Si el otro canal está listo y fluido, conmuta ya para evitar cualquier microcorte
                         const altKey = ch.key === 'priv' ? 'pub' : 'priv';
                         if (activeKey === ch.key && channels[altKey].hasMedia && channels[altKey].flowing) {
                             selectActiveChannel(altKey);
@@ -310,20 +340,43 @@
             });
         }
 
-        function openControlLink(ch) {
+        function openControlLink(ch, triggerCheckLiveNow = false) {
             if (!ch.peer || ch.peer.destroyed || ch.peer.disconnected) return;
-            if (ch.dataConn && ch.dataConn.open) return;
+            if (ch.dataConn && ch.dataConn.open) {
+                if (triggerCheckLiveNow) {
+                    try { ch.dataConn.send({ command: 'check_live' }); } catch (e) {}
+                }
+                return;
+            }
+            if (ch.dataConnecting) return;
 
             try {
-                const conn = ch.peer.connect(ch.hostId, { reliable: true });
+                ch.dataConnecting = true;
+                const conn = ch.peer.connect(ch.hostId, {
+                    reliable: true,
+                    metadata: { role: 'listener' }
+                });
                 ch.dataConn = conn;
-                conn.on('close', () => { if (ch.dataConn === conn) ch.dataConn = null; });
-                conn.on('error', () => { if (ch.dataConn === conn) ch.dataConn = null; });
-            } catch (e) {}
+                conn.on('open', () => {
+                    ch.dataConnecting = false;
+                    if (triggerCheckLiveNow && !ch.hasMedia) {
+                        try { conn.send({ command: 'check_live' }); } catch (e) {}
+                    }
+                });
+                conn.on('close', () => {
+                    if (ch.dataConn === conn) { ch.dataConn = null; ch.dataConnecting = false; }
+                });
+                conn.on('error', () => {
+                    if (ch.dataConn === conn) { ch.dataConn = null; ch.dataConnecting = false; }
+                });
+            } catch (e) {
+                ch.dataConnecting = false;
+            }
         }
 
         function initChannelPeer(ch) {
             clearChannelTimers(ch);
+            ch.dataConnecting = false;
             if (ch.peer) {
                 try { ch.peer.destroy(); } catch (e) {}
                 ch.peer = null;
@@ -338,7 +391,7 @@
                 connectChannel(ch);
             });
 
-            // Acepta llamadas entrantes de recuperación si el Estudio pulsa "Refrescar Conexiones"
+            // Acepta llamadas entrantes (check_live o "Refrescar Conexiones" desde el Estudio)
             peer.on('call', (incomingCall) => {
                 if (ch.peer !== peer) return;
                 if (ch.hasMedia && ch.flowing && ch.call) {
@@ -360,7 +413,6 @@
 
             peer.on('error', (err) => {
                 if (ch.peer !== peer) return;
-                // Si el flujo de audio P2P ya está activo, jamás se corta por un aviso del servidor de señalización
                 if (ch.hasMedia) {
                     if (peer.disconnected && !peer.destroyed) {
                         try { peer.reconnect(); } catch (e) {}
@@ -393,11 +445,11 @@
                 try { prev.close(); } catch (e) {}
             }
 
-            // Enlace de datos registrado en el transmisor para soporte de "Refrescar Conexiones" y fallback legacy
-            openControlLink(ch);
-
             const localDummy = getSilentStream();
+
             if (localDummy) {
+                // Camino 1: llamada directa de oyente + registro de enlace de control para "Refrescar Conexiones"
+                openControlLink(ch, false);
                 const outCall = ch.peer.call(ch.hostId, localDummy, {
                     metadata: { role: 'listener' },
                     sdpTransform: enhanceSdp
@@ -406,17 +458,19 @@
                 if (outCall) {
                     bindCallStreamHandlers(ch, outCall);
                 } else {
-                    scheduleChannelReconnect(ch, 3000);
-                    return;
+                    openControlLink(ch, true);
                 }
-            }
 
-            // Respaldo híbrido: si en 4.5s no contestó por llamada directa, solicita empuje por check_live
-            ch.legacyFallbackTimer = setTimeout(() => {
-                if (!ch.hasMedia && ch.dataConn && ch.dataConn.open) {
-                    try { ch.dataConn.send({ command: 'check_live' }); } catch (e) {}
-                }
-            }, 4500);
+                // Camino 2 (respaldo rápido a los 3.5s si el contexto mudo inicial estaba suspendido por el móvil)
+                ch.legacyFallbackTimer = setTimeout(() => {
+                    if (!ch.hasMedia) {
+                        openControlLink(ch, true);
+                    }
+                }, 3500);
+            } else {
+                // Si el navegador móvil bloqueó AudioContext antes de tocar pantalla, pide empuje directo check_live al instante
+                openControlLink(ch, true);
+            }
 
             ch.callTimeout = setTimeout(() => {
                 if (!ch.hasMedia) {
@@ -435,8 +489,8 @@
             requestWakeLock();
             setupMediaSession();
 
-            if (!channels.priv.hasMedia) scheduleChannelReconnect(channels.priv, 100);
-            if (!channels.pub.hasMedia) scheduleChannelReconnect(channels.pub, 100);
+            if (!channels.priv.hasMedia) scheduleChannelReconnect(channels.priv, 80);
+            if (!channels.pub.hasMedia) scheduleChannelReconnect(channels.pub, 80);
             evaluateFailover();
         });
 
@@ -467,7 +521,7 @@
             }
         });
 
-        // Vigilante dual continuo cada 3 segundos (mide paquetes reales en ambos caminos durante horas)
+        // Vigilante dual continuo cada 3 segundos (mide paquetes RTP reales en ambos caminos durante horas)
         setInterval(async () => {
             for (const key of ['priv', 'pub']) {
                 const ch = channels[key];
@@ -495,7 +549,7 @@
                     continue;
                 }
 
-                openControlLink(ch);
+                openControlLink(ch, false);
 
                 if (ch.call && ch.call.peerConnection) {
                     try {
@@ -517,7 +571,6 @@
                         } else {
                             ch.stallCount++;
                             const altKey = key === 'priv' ? 'pub' : 'priv';
-                            // Si el canal activo deja de recibir paquetes 6s y el gemelo está vivo, cambia sin corte
                             if (activeKey === key && ch.stallCount >= 2 && channels[altKey].hasMedia && channels[altKey].flowing) {
                                 selectActiveChannel(altKey);
                             }
@@ -532,13 +585,13 @@
 
             evaluateFailover();
 
-            // Recuperación automática tras interrupciones del sistema (ej. llamada telefónica entrante en el móvil)
+            // Recuperación automática tras llamadas telefónicas o interrupciones de audio del sistema
             if (!userPaused && !playPendingGesture && activeKey && channels[activeKey].hasMedia && reproductor.paused) {
                 safePlay();
             }
         }, 3000);
 
-        // Keep-Alive HTTP hacia el servidor privado en Render para emisiones indefinidas
+        // Keep-Alive HTTP hacia el servidor privado en Render
         function wakePrivateServer() {
             fetch(`https://${PRIVATE_SERVER}/`, { mode: 'no-cors', cache: 'no-store' }).catch(() => {});
         }
